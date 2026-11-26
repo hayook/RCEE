@@ -23,19 +23,32 @@ const languagesConfig = {
 }
 
 app.post('/run', async (req, res) => {
-	const { code, lang } = req.body;
+	const { jobId, code, lang } = req.body;
 
 	if (!(lang in languagesConfig))
 		return res.status(400).json({ error: "Bad request: Language not specified or not supported" });
 
+	if (!jobId)
+		return res.status(400).json({ error: "Bad request: Missing job id" });
+
 	let submissionDir = null;
 	let container = null;
+
 	try {
 		submissionDir = await fs.mkdtemp(path.join(os.tmpdir(), "rcee-submission-"));
 		writeFileSync(path.join(submissionDir, languagesConfig[lang].fileName), code || "");
 		await fs.chown(submissionDir, 1000, 1000);
 		await fs.chown(path.join(submissionDir, languagesConfig[lang].fileName), 1000, 1000);
+		res.sendStatus(202);
+	} catch (err) {
+		console.error(err);
+		fs.rm(submissionDir, { recursive: true, force: true }).catch(() => { });
+		res.status(500).json({ error: "Something went wrong." });
+		return;
+	}
 
+	let result = null;
+	try {
 		const containerOptions = {
 			Image: "mc-sandbox",
 			Tty: true,
@@ -70,11 +83,16 @@ app.post('/run', async (req, res) => {
 		if (t === TIMEOUT_RESULT)
 			logs += "Execution taking too long";
 
-		res.json({ output: logs.toString() });
+		result = { status: "success", output: logs.toString() };
 	} catch (err) {
 		console.error(err);
-		res.status(500).json({ error: "Something went wrong." });
+		result = { status: "failed", error: "Something went wrong" };
 	} finally {
+		fetch(`http://localhost:5000/result/${jobId}`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(result),
+		}).catch(() => {});
 		if (container)
 			container.remove({ force: true }).catch(() => { });
 		if (submissionDir)
