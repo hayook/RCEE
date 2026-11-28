@@ -7,9 +7,32 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-const WAIT_TIMEOUT_MS = 20 * 1000; // 20 seconds
-
+/* If the runner doesn't call back to update the job state,
+ * or the client doesn't retrieve the job data,
+ * a timeout property on the job and a background function
+ * to clean up stale jobs would be a solution. However, we'll
+ * be moving to persistent storage anyway, so we don't need
+ * to worry about pending or unretrieved jobs. It's up to the
+ * client to implement a timeout.
+ */
 const jobs = {};
+
+app.get('/result/:id', async (req, res) => {
+	const jobId = req.params.id;
+	if (!(jobId in jobs)) {
+		res.sendStatus(404);
+		return;
+	}
+
+	if (!("data" in jobs[jobId])) {
+		res.sendStatus(202);
+		return;
+	}
+
+	/* For now just forwards the runner response as is */
+	res.json(jobs[jobId].data);
+	delete jobs[jobId];
+});
 
 app.post('/result/:id', async (req, res) => {
 	const jobId = req.params.id;
@@ -18,21 +41,24 @@ app.post('/result/:id', async (req, res) => {
 		return;
 	}
 
-	/* This should not happen.
-	 * The runner called back before the hand shake, or after
-	 * the acceptance and before the registration operations.
-	 * or after the acceptance and before the registration operations.
-	 * A way to avoid all that, is to create the waitPromise before
-	 * even calling the runner. Not sure whether i want ot do that.
+	/* If the runner calls before it sends an acceptance, it
+	 * makes sense to reject the request.
+	 * But still not sure, what to do in the case when it calls
+	 * between the operations of checking the 202 resopnse and
+	 * setting the `accepted` flag.
 	 */
-	if (!jobs[jobId].resolve) {
-		console.log("Job not ready");
-		res.sendStatus(500);
+	if (!jobs[jobId].accepted) {
+		res.sendStatus(403);
+		return;
+	}
+
+	/* Prevent multiple callbacks on the same job */
+	if ("data" in jobs[jobId]) {
+		res.sendStatus(403);
 		return;
 	}
 
 	jobs[jobId].data = req.body;
-	jobs[jobId].resolve();
 	res.sendStatus(200);
 });
 
@@ -53,27 +79,13 @@ app.post('/run', async (req, res) => {
 		if (response.status !== 202)
 			throw new Error(`Couldn't register a job. runner service returned ${response.status}`);
 
-		const waitPromise = new Promise(resolve => {
-			jobs[jobId].resolve = resolve;
-			console.log("Waiting for runner service to callback...");
-		});
-
-		const timeoutPromise = new Promise((_, reject) => {
-			setTimeout(() => reject(new Error("Waiting for runner timedout")), WAIT_TIMEOUT_MS);
-		});
-
-		await Promise.race([waitPromise, timeoutPromise]);
-
-		if (jobs[jobId].data.status === "failed")
-			throw new Error(`runner service failed: ${jobs[jobId].data.error}`);
-
-		res.json({ output: jobs[jobId].data.output });
+		jobs[jobId].accepted = true;
+		res.status(202).json({ jobId });
 	} catch (err) {
 		console.log(err);
-		res.status(500).json({ error: "Something went wrong." });
-	} finally {
 		if (jobId)
-			delete jobs[jobId];
+			delete jobs[jobId]
+		res.sendStatus(500);
 	}
 });
 
