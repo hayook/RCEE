@@ -15,6 +15,7 @@ app.use(express.json());
 
 const TIMEOUT_MS = 10_000; // 10 seconds
 const TIMEOUT_RESULT = 1234;
+const MAX_CONCURRENT_JOBS = 3;
 
 const languagesConfig = {
 	"C": { fileName: "main.c", cmd: ["sh", "-c", "gcc /code/main.c -o /tmp/a.out && /tmp/a.out"] },
@@ -22,33 +23,26 @@ const languagesConfig = {
 	"JavaScript": { fileName: "main.js", cmd: ["sh", "-c", "node /code/main.js"] },
 }
 
-app.post('/run', async (req, res) => {
-	const { jobId, code, lang } = req.body;
+const jobs = [];
+let concurrent_jobs = 0;
 
-	if (!(lang in languagesConfig))
-		return res.status(400).json({ error: "Bad request: Language not specified or not supported" });
+async function processNextJob() {
+	if (jobs.length === 0)
+		return;
 
-	if (!jobId)
-		return res.status(400).json({ error: "Bad request: Missing job id" });
+	const { jobId, code, lang } = jobs.shift();
+	concurrent_jobs += 1;
 
 	let submissionDir = null;
 	let container = null;
+	let result = null;
 
 	try {
 		submissionDir = await fs.mkdtemp(path.join(os.tmpdir(), "rcee-submission-"));
 		writeFileSync(path.join(submissionDir, languagesConfig[lang].fileName), code || "");
 		await fs.chown(submissionDir, 1000, 1000);
 		await fs.chown(path.join(submissionDir, languagesConfig[lang].fileName), 1000, 1000);
-		res.sendStatus(202);
-	} catch (err) {
-		console.error(err);
-		fs.rm(submissionDir, { recursive: true, force: true }).catch(() => { });
-		res.status(500).json({ error: "Something went wrong." });
-		return;
-	}
 
-	let result = null;
-	try {
 		const containerOptions = {
 			Image: "mc-sandbox",
 			Tty: true,
@@ -85,19 +79,37 @@ app.post('/run', async (req, res) => {
 
 		result = { status: "success", output: logs.toString() };
 	} catch (err) {
-		console.error(err);
+		console.log(err);
 		result = { status: "failed", error: "Something went wrong" };
 	} finally {
+		concurrent_jobs -= 1;
+		processNextJob();
 		fetch(`http://localhost:5000/result/${jobId}`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify(result),
-		}).catch(() => {});
+		}).catch(() => { });
 		if (container)
 			container.remove({ force: true }).catch(() => { });
 		if (submissionDir)
 			fs.rm(submissionDir, { recursive: true, force: true }).catch(() => { });
 	}
+}
+
+app.post('/run', async (req, res) => {
+	const { jobId, code, lang } = req.body;
+
+	if (!(lang in languagesConfig))
+		return res.status(400).json({ error: "Bad request: Language not specified or not supported" });
+
+	if (!jobId)
+		return res.status(400).json({ error: "Bad request: Missing job id" });
+
+	jobs.push({ jobId, code, lang });
+	res.sendStatus(202);
+
+	if (concurrent_jobs < MAX_CONCURRENT_JOBS)
+		processNextJob();
 });
 
 app.listen(8000, () => console.log('Server Started On Port 8000'));  
