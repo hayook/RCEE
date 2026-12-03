@@ -4,9 +4,13 @@ A browser-based code execution platform that allows users to write,
 compile and run C, Python, and JavaScript without installing a local development
 environment.
 
+---
+
 ### The challenge:
 
 Securely execute untrusted, arbitrary code on the server at scale.
+
+![Demo](./assets/demo.gif)
 
 ### Backend architecture
 
